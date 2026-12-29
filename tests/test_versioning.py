@@ -36,7 +36,7 @@ def test_resolve_version_empty_dict():
 
 
 def test_resolve_version_numeric_keys():
-    # Lexicographic comparison: '28.12' >= '28' but '28.12' < '28.16'
+    # Numeric comparison: 28 <= 28.12 < 28.16 < 29.4.1
     assert resolve_version(
         "28.12", {"28": [A], "28.16": [B], "29.4.1": [C]}
     ) == [A]
@@ -44,6 +44,143 @@ def test_resolve_version_numeric_keys():
 
 def test_resolve_version_numeric_exact():
     assert resolve_version("28.16", {"28": [A], "28.16": [B]}) == [B]
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        ("31.0.1", None),
+        ("31.14", [B]),
+        ("32.8.2", [B]),
+        ("32.9", [C]),
+        ("32.9.1", [C]),
+        ("32.10", [C]),
+        ("32.15.1_coin", [C]),
+        ("32.15.1(L)", [C]),
+        ("33.0", [C]),
+    ],
+)
+def test_resolve_version_multidigit_and_suffixes(requested, expected):
+    versions = {"31.0.2": [A], "31.1.2": [B], "32.9": [C]}
+    assert resolve_version(requested, versions) == expected
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        ("30.9", None),
+        ("31.0", [A]),
+        ("32.2", [A]),
+        ("32.8", [A]),
+        ("32.9", [A]),
+        ("32.10", [B]),
+        ("32.11", [B]),
+    ],
+)
+def test_resolve_version_single_digit_against_multidigit(requested, expected):
+    versions = {"31.0": [A], "32.10": [B]}
+    assert resolve_version(requested, versions) == expected
+
+
+def test_resolve_version_suffix_equivalence_and_exact_match():
+    assert resolve_version("32.15.1", {"32.15.1_coin": [A]}) == [A]
+    assert resolve_version("32.15.1_coin", {"32.15.1": [A]}) == [A]
+    versions = {"32.15.1": [A], "32.15.1_coin": [B]}
+    assert resolve_version("32.15.1", versions) == [A]
+    assert resolve_version("32.15.1_coin", versions) == [B]
+
+
+def test_resolve_version_suffix_does_not_outrank_patch():
+    versions = {"32.15.1_coin": [A], "32.15.1.1": [B]}
+    assert resolve_version("32.15.1", versions) == [A]
+    assert resolve_version("32.15.1.1", versions) == [B]
+    assert resolve_version("32.15.1-beta", {"32.9": [A], "32.15.1": [B]}) == [B]
+
+
+def test_resolve_version_intermediate_suffix_and_non_numeric_tail():
+    assert resolve_version("32.9_x.2", {"32.9.1": [A], "32.10": [B]}) == [A]
+    assert resolve_version("32.9.foo", {"32.9": [A], "32.10": [B]}) == [A]
+    assert resolve_version("32..1", {"32.0.1": [A], "32.1": [B]}) == [A]
+
+
+def test_resolve_version_unsorted_dict():
+    versions = {"32.9": [B], "32.10": [C], "31.1.2": [A]}
+    assert resolve_version("32.2", versions) == [A]
+    assert resolve_version("32.9.5", versions) == [B]
+    assert resolve_version("32.15.1_coin", versions) == [C]
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        ("v1", None),
+        ("v1.5", [A]),
+        ("v1.9", [A]),
+        ("v1.10", [B]),
+        ("v1.10_coin", [B]),
+        ("v2", [C]),
+        ("v10", [C]),
+    ],
+)
+def test_resolve_version_prefixed_multidigit(requested, expected):
+    versions = {"v1.2": [A], "v1.10": [B], "v2": [C]}
+    assert resolve_version(requested, versions) == expected
+
+
+def test_resolve_version_prefixed_non_numeric_and_mixed():
+    rev_versions = {"rev": [A], "rev2": [B], "rev10": [C]}
+    assert resolve_version("rev", rev_versions) == [A]
+    assert resolve_version("rev1", rev_versions) == [A]
+    assert resolve_version("rev2.5", rev_versions) == [B]
+    assert resolve_version("rev10", rev_versions) == [C]
+
+    alpha_versions = {"alpha": [A], "beta": [B]}
+    assert resolve_version("alpha", alpha_versions) == [A]
+    assert resolve_version("gamma", alpha_versions) == [B]
+    assert resolve_version("0", alpha_versions) is None
+
+    mixed_versions = {"1.0": [A], "v1": [B], "alpha": [C]}
+    assert resolve_version("", mixed_versions) is None
+    assert resolve_version("1.5", mixed_versions) == [A]
+    assert resolve_version("alpha", mixed_versions) == [C]
+    assert resolve_version("v1.5", mixed_versions) == [B]
+
+
+def test_blockfile_read_resolves_multidigit_version():
+    from cfinterface.components.block import Block
+    from cfinterface.files.blockfile import BlockFile
+
+    class OldBlock(Block):
+        BEGIN_PATTERN = "BEGIN"
+        END_PATTERN = "END"
+
+        def read(self, file, *args, **kwargs):
+            self.data = ["old", file.readline()]
+            file.readline()
+
+    class NewBlock(Block):
+        BEGIN_PATTERN = "BEGIN"
+        END_PATTERN = "END"
+
+        def read(self, file, *args, **kwargs):
+            self.data = ["new", file.readline()]
+            file.readline()
+
+    class VersionedNumericBlockFile(BlockFile):
+        BLOCKS = [OldBlock]
+        VERSIONS = {"31.1.2": [OldBlock], "32.9": [NewBlock]}
+
+    content = "BEGIN\npayload\nEND\n"
+    f_old = VersionedNumericBlockFile.read(content, version="32.2")
+    f_new = VersionedNumericBlockFile.read(content, version="32.15.1_coin")
+    assert len(list(f_old.data.of_type(OldBlock))) == 1
+    assert len(list(f_old.data.of_type(NewBlock))) == 0
+    assert len(list(f_new.data.of_type(NewBlock))) == 1
+    assert len(list(f_new.data.of_type(OldBlock))) == 0
+    assert f_old.validate(version="32.2").expected_types == [OldBlock]
+    assert f_old.validate(version="32.2").missing_types == []
+    assert f_new.validate(version="32.15.1_coin").expected_types == [NewBlock]
+    assert f_new.validate(version="32.15.1_coin").missing_types == []
 
 
 def test_schema_version_construction():

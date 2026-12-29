@@ -1,4 +1,8 @@
+import re
 from typing import Any, NamedTuple
+
+_VERSION_PREFIX_RE = re.compile(r"^(\D*)(\d.*)$")
+_LEADING_INT_RE = re.compile(r"\d+")
 
 
 class SchemaVersion(NamedTuple):
@@ -10,6 +14,27 @@ class SchemaVersion(NamedTuple):
     description: str = ""
 
 
+def _version_key(version: str) -> tuple[str, tuple[int, ...]]:
+    """
+    Build a comparable sort key for a version string.
+
+    Separates any leading non-digit prefix (e.g. ``"v"`` in ``"v1.5"``) from
+    the dot-separated numeric tail and parses the leading integer of each
+    component so non-numeric suffixes (e.g. ``"_coin"``, ``"(L)"``) are ignored.
+    Strings without digits keep their literal text with an empty numeric tuple.
+    """
+    match = _VERSION_PREFIX_RE.match(version)
+    if match is None:
+        return (version, ())
+    prefix = match.group(1)
+    numeric_part = match.group(2)
+    parts = tuple(
+        int(m.group()) if (m := _LEADING_INT_RE.match(part)) else 0
+        for part in numeric_part.split(".")
+    )
+    return (prefix, parts)
+
+
 def resolve_version(
     requested: str,
     versions: dict[str, list[type]],
@@ -17,13 +42,23 @@ def resolve_version(
     """
     Return the component list for the most recent version key <= requested.
 
-    Keys are compared lexicographically. Returns None when requested is
-    older than every available key.
+    Versions are compared numerically component by component (ignoring
+    non-numeric suffixes such as ``"_coin"`` or ``"(L)"``), while preserving
+    any leading non-digit prefix (such as ``"v"`` in ``"v1.5"``). Strings
+    without digits fall back to lexicographic comparison. Returns None when
+    requested is older than every available key.
     """
-    available_versions = sorted(versions.keys())
-    recent_versions = [ver for ver in available_versions if requested >= ver]
-    if recent_versions:
-        return versions.get(recent_versions[-1])
+    if requested in versions:
+        return versions[requested]
+    requested_key = _version_key(requested)
+    candidates = [
+        (key, ver)
+        for ver in versions
+        if (key := _version_key(ver)) <= requested_key
+    ]
+    if candidates:
+        _, latest = max(candidates, key=lambda item: item[0])
+        return versions[latest]
     return None
 
 
